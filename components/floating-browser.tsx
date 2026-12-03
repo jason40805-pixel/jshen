@@ -193,10 +193,18 @@ export function FloatingBrowser() {
       try {
         setCaptchaReady(false);
         setCaptchaToken("");
-        const response = await fetchWithTimeout(`${officialBases.TZ}/api/v1/config`, { mode: "cors" });
-        const config = await response.json() as { data?: { captcha?: { provider?: string; sitekey?: string } } };
-        const sitekey = config.data?.captcha?.sitekey;
-        if (!response.ok || config.data?.captcha?.provider !== "turnstile" || !sitekey) throw new Error("無法取得官方人機驗證設定");
+        let sitekey = "";
+        try {
+          const response = await fetchWithTimeout(`${officialBases.TZ}/api/v1/config`, { mode: "cors" });
+          const config = await response.json() as { data?: { captcha?: { provider?: string; sitekey?: string } } };
+          if (response.ok && config.data?.captcha?.provider === "turnstile") sitekey = config.data.captcha.sitekey || "";
+        } catch { /* Fall back to the same-origin public config endpoint. */ }
+        if (!sitekey) {
+          const response = await fetchWithTimeout("/api/tz-captcha-config", { cache: "no-store" });
+          const config = await response.json() as { provider?: string; sitekey?: string };
+          if (response.ok && config.provider === "turnstile") sitekey = config.sitekey || "";
+        }
+        if (!sitekey) throw new Error("無法取得 TZ 官方人機驗證設定");
         if (!turnstileWindow().turnstile) {
           let script = document.querySelector<HTMLScriptElement>('script[data-jshen-turnstile="true"]');
           if (!script) {
@@ -222,7 +230,7 @@ export function FloatingBrowser() {
         });
         setCaptchaReady(true);
       } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : "無法載入人機驗證");
+        if (!cancelled) setError(cause instanceof Error && cause.message !== "Failed to fetch" ? cause.message : "無法載入 TZ 官方人機驗證，請稍後重試");
       }
     };
     void setup();
