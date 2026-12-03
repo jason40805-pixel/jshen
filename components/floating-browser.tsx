@@ -13,12 +13,18 @@ export function openFloatingBrowser(platform: Platform, tableId: string) {
 const platforms: Platform[] = ["MT", "DG", "歐博"];
 const gameCodes: Record<Platform, string> = { MT: "MTLI", DG: "DGLI", 歐博: "AB01" };
 type Site = "TZ" | "OFA";
-const officialBases: Record<Site, string> = { TZ: "https://www.tz6868.com", OFA: "https://www.ofa1188.net" };
+const officialBases: Record<Site, string> = { TZ: "https://www.tz6868.cc", OFA: "https://www.ofa1188.net" };
 const lastUsernameKeys: Record<Site, string> = { TZ: "jshen:tz-last-username", OFA: "jshen:ofa-last-username" };
 const emptyUrls: Record<Platform, string> = { MT: "", DG: "", 歐博: "" };
 
 type WindowBounds = { left: number; top: number; width: number; height: number };
 type WindowGesture = { mode: "move" | "resize"; pointerId: number; x: number; y: number; bounds: WindowBounds };
+type TurnstileApi = {
+  render: (element: HTMLElement, options: { sitekey: string; callback: (token: string) => void; "expired-callback": () => void; "error-callback": (code: string) => void }) => string;
+  reset: (widgetId: string) => void;
+  remove: (widgetId: string) => void;
+};
+const turnstileWindow = () => window as Window & { turnstile?: TurnstileApi };
 
 function fitWindow(bounds: WindowBounds): WindowBounds {
   const margin = 8;
@@ -107,6 +113,10 @@ export function FloatingBrowser() {
   const token = useRef("");
   const deviceId = useRef("");
   const retrying = useRef<Partial<Record<Platform, boolean>>>({});
+  const captchaContainer = useRef<HTMLDivElement>(null);
+  const captchaWidget = useRef<string | null>(null);
+  const [captchaToken, setCaptchaToken] = useState("");
+  const [captchaReady, setCaptchaReady] = useState(false);
 
   const beginAdjustment = (event: ReactPointerEvent<HTMLElement>, mode: WindowGesture["mode"]) => {
     if (mobile || large || event.button !== 0 || !event.isPrimary) return;
@@ -177,6 +187,55 @@ export function FloatingBrowser() {
   }, [lastUsernameKey]);
 
   useEffect(() => {
+    if (!visible || site !== "TZ" || authenticated) return;
+    let cancelled = false;
+    const setup = async () => {
+      try {
+        setCaptchaReady(false);
+        setCaptchaToken("");
+        const response = await fetchWithTimeout(`${officialBases.TZ}/api/v1/config`, { mode: "cors" });
+        const config = await response.json() as { data?: { captcha?: { provider?: string; sitekey?: string } } };
+        const sitekey = config.data?.captcha?.sitekey;
+        if (!response.ok || config.data?.captcha?.provider !== "turnstile" || !sitekey) throw new Error("無法取得官方人機驗證設定");
+        if (!turnstileWindow().turnstile) {
+          let script = document.querySelector<HTMLScriptElement>('script[data-jshen-turnstile="true"]');
+          if (!script) {
+            script = document.createElement("script");
+            script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+            script.async = true;
+            script.dataset.jshenTurnstile = "true";
+            document.head.appendChild(script);
+          }
+          await new Promise<void>((resolve, reject) => {
+            if (turnstileWindow().turnstile) return resolve();
+            script!.addEventListener("load", () => resolve(), { once: true });
+            script!.addEventListener("error", () => reject(new Error("無法載入人機驗證")), { once: true });
+          });
+        }
+        const turnstile = turnstileWindow().turnstile;
+        if (cancelled || !captchaContainer.current || !turnstile) return;
+        captchaWidget.current = turnstile.render(captchaContainer.current, {
+          sitekey,
+          callback: (value) => { setCaptchaToken(value); setError(""); },
+          "expired-callback": () => setCaptchaToken(""),
+          "error-callback": (code) => { setCaptchaToken(""); setError(`官方人機驗證失敗（${code}）`); },
+        });
+        setCaptchaReady(true);
+      } catch (cause) {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : "無法載入人機驗證");
+      }
+    };
+    void setup();
+    return () => {
+      cancelled = true;
+      const turnstile = turnstileWindow().turnstile;
+      if (captchaWidget.current && turnstile) turnstile.remove(captchaWidget.current);
+      captchaWidget.current = null;
+      setCaptchaToken("");
+    };
+  }, [visible, site, authenticated]);
+
+  useEffect(() => {
     const handleOpen = (event: Event) => {
       const detail = (event as CustomEvent<{ platform?: Platform; tableId?: string }>).detail;
       if (detail?.platform && platforms.includes(detail.platform)) {
@@ -221,6 +280,7 @@ export function FloatingBrowser() {
   const login = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!username.trim() || !password) { setError(`請輸入 ${site} 帳號密碼`); return; }
+    if (site === "TZ" && !captchaToken) { setError("請先完成人機驗證"); return; }
     setBusy(true);
     setError("");
     try {
@@ -229,10 +289,10 @@ export function FloatingBrowser() {
         crypto.getRandomValues(bytes);
         deviceId.current = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
       }
-      const response = await fetchWithTimeout(`${officialBases[site]}/api/v1/login`, {
+      const response = await fetchWithTimeout(`${officialBases[site]}/api/${site === "TZ" ? "v2" : "v1"}/login`, {
         method: "POST",
         mode: "cors",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: { "Content-Type": "application/json", Accept: "application/json", ...(site === "TZ" ? { "X-Captcha-Token": captchaToken } : {}) },
         body: JSON.stringify({ username: username.trim(), password, device_id: deviceId.current }),
       });
       const payload = await response.json().catch(() => null);
@@ -247,6 +307,7 @@ export function FloatingBrowser() {
       await refresh(mobile ? [platform] : platforms, memberToken);
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "AbortError" ? `${site} 連線逾時，請重試` : cause instanceof Error ? cause.message : `${site} 登入失敗`);
+      if (site === "TZ") { setCaptchaToken(""); if (captchaWidget.current) turnstileWindow().turnstile?.reset(captchaWidget.current); }
     } finally {
       setBusy(false);
     }
@@ -307,7 +368,8 @@ export function FloatingBrowser() {
             <h2 className="text-base font-semibold">請輸入 {site} 帳號密碼</h2>
             <input id={`${site.toLowerCase()}-username`} name={`${site.toLowerCase()}-username`} value={username} onChange={(event) => setUsername(event.target.value)} autoComplete={`section-${site.toLowerCase()} username`} placeholder={`${site} 帳號`} aria-label={`${site} 帳號`} className="rounded border border-slate-600 bg-[#18243a] px-3 py-2 text-sm" />
             <input id={`${site.toLowerCase()}-password`} name={`${site.toLowerCase()}-password`} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={`section-${site.toLowerCase()} current-password`} placeholder={`${site} 密碼`} aria-label={`${site} 密碼`} className="rounded border border-slate-600 bg-[#18243a] px-3 py-2 text-sm" />
-            <button type="submit" disabled={busy} className="rounded bg-cyan-700 px-3 py-2 text-sm hover:bg-cyan-600 disabled:opacity-50">{busy ? "登入中…" : "登入"}</button>
+            {site === "TZ" && <div aria-label="官方人機驗證" ref={captchaContainer} className="min-h-[65px]" />}
+            <button type="submit" disabled={busy || (site === "TZ" && (!captchaReady || !captchaToken))} className="rounded bg-cyan-700 px-3 py-2 text-sm hover:bg-cyan-600 disabled:opacity-50">{busy ? "登入中…" : "登入"}</button>
             {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
           </form>
         ) : (
